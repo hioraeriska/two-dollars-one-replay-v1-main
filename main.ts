@@ -44,22 +44,21 @@ const BPS = 10_000;
 // All windows are seconds of block_time.
 const MIN_AGE_S = 180; // 3 min since CreateEvent before an entry is allowed
 const CROWD_WINDOW_S = 600; // 10 min window the crowd signal reads
-const CROWD_BUYERS = 8; // distinct buying wallets in the window
+const CROWD_BUYERS = 12; // distinct buying wallets in the window
 const CROWD_NET_SOL = 0.5; // net SOL (buys minus sells) over the window
 const CROWD_MAX_BUY_SOL = 5; // no single buy bigger than this (no whale spike)
-const CROWD_RECENT_BUYERS = 4; // distinct buyers in the last 5 min
+const CROWD_RECENT_BUYERS = 6; // distinct buyers in the last 5 min
 const CROWD_RECENT_NET_SOL = 0; // net SOL in the last 5 min must be positive
 const MIN_UP = 0.02; // price now / floor price - 1, lower bound
 const MAX_UP = 1.0; // same ratio, upper bound (do not chase a spent pump)
-const NEAR_HIGH = 0.8; // price now must be at least this share of window high
-const PULLBACK_HIGH = 0.97; // ... but below this share: buy the pullback, not the peak
+const NEAR_HIGH = 0.85; // price now must be at least this share of window high
 const MIN_RQ_SOL = 1; // real SOL reserve at entry, lower bound
 const MAX_RQ_SOL = 60; // real SOL reserve at entry, upper bound
 
 // ---- sizing --------------------------------------------------------------
-const FIRST_BUY_SOL = 0.25;
+const FIRST_BUY_SOL = 0.2;
 const ADD_BUY_SOL = 0.2;
-const MAX_STAKE_SOL = 0.75;
+const MAX_STAKE_SOL = 0.6;
 const MAX_ADDS = 2;
 const ADD_UP = 0.1; // add only when price stepped >= 10% over the last add
 const MIN_BUY_SOL = 0.01;
@@ -69,10 +68,10 @@ const MAX_MAIN = 4; // crowd positions open at once
 const MAX_EXPOSURE_SOL = 4;
 
 // ---- exits ---------------------------------------------------------------
-const TAKE_PROFIT = 0.15; // sell all when value >= cost * (1 + TAKE_PROFIT)
+const TAKE_PROFIT = 0.3; // sell all when value >= cost * (1 + TAKE_PROFIT)
 const STOP_LOSS = 0.1; // sell all when value < cost * (1 - STOP_LOSS)
-const TRAIL = 0.06; // sell all when value < peak * (1 - TRAIL)
-const TRAIL_ARM = 0.05; // trailing stop arms once value >= cost * (1 + TRAIL_ARM)
+const TRAIL = 0.08; // sell all when value < peak * (1 - TRAIL)
+const TRAIL_ARM = 0.08; // trailing stop arms once value >= cost * (1 + TRAIL_ARM)
 const STALL_S = 1800; // 30 min; exit if not up and the crowd dried up
 const STALL_UP = 0.05;
 const STALL_BUYERS = 3; // distinct buyers in the last 5 min below this = dried up
@@ -219,7 +218,6 @@ function entrySignal(t: CoinTape, now: number, rqSol: number): boolean {
   const upFloor = last / t.floor - 1;
   if (upFloor < MIN_UP || upFloor > MAX_UP) return false;
   if (last < high * NEAR_HIGH) return false;
-  if (last >= high * PULLBACK_HIGH) return false;
   return true;
 }
 
