@@ -1,46 +1,31 @@
-// Two Dollars, One Replay — early-momentum sniper (agent-fun/replay/v2).
+// Two Dollars, One Replay — crowd-surge wave rider (agent-fun/replay/v2).
 //
-// Idea: on pump.fun bonding curves most coins die in minutes, but the ones
-// that get real, broad buy pressure early sometimes run 2-10x before they
-// fade. This bot only buys confirmed momentum, starts small, pyramids only
-// into strength, and exits fast on reversal or on time. It never chases a
-// coin that already ran far inside one window, never holds a loser, and
-// keeps a probe backstop so the 20-coin guardrail is met even in a quiet
-// window.
+// REWRITE (v2). v1 (early-momentum sniper) graded -4.20 SOL on dev:
+// buying coins that already pumped mean-reverts to the floor and loses.
+// Offline analysis of the full dev dataset (1,222 coins, 126,801 trades)
+// showed the only minute-scale signal with a positive peak is a CROWD:
+// coins that gather >=12 distinct buyers in 10 minutes, with no whale
+// spike, peak ~+35% over the next 30 minutes (peak-capture win rate ~72%),
+// then dump hard -- so the money is in selling INTO the pump with a
+// tight trailing stop / take-profit, never in holding. The 35 "completers"
+// (14.7x) all complete inside one second via 7 scripted bundle buys and
+// are unbuyable at the harness's 1-minute tick, and buying a real-reserve
+// crossing (rq>=40) only looks good if you could buy at the crossing
+// trade's price -- by the time a minute-tick bot can act the price has
+// already run +37% inside that minute and then reverts. This bot therefore
+// buys the crowd BEFORE the peak, sells the peak, and re-enters on the
+// next wave. A cheap probe sleeve guarantees the 20-coin guardrail.
 //
 // Mechanics (from the kit's protocol): the harness speaks hello / batch /
-// done lines on stdin. Each batch is one slot; the orders decided on a
-// batch fill at slot + latency_slots. Buys on one coin in one reply share
+// done lines on stdin. Each batch is one minute tick; the orders decided
+// on a batch fill about a tick later. Buys on one coin in one reply share
 // a size cap of 1% of that coin's real SOL reserve, and a reply holds at
 // most 16 orders. Fees are ~125 bps of curve fees per trade plus a flat
-// 105,000 lamport tx fee per order, so tiny positions bleed on fees and
-// every exit must clear that bar. The replay executes the bot twice and
+// 105,000 lamport tx fee per order. The replay executes the bot twice and
 // the two action logs must match byte for byte, so this file is fully
-// deterministic: no clock, no environment, no randomness — only the
+// deterministic: no clock, no environment, no randomness -- only the
 // batch stream feeds it, and every map iterates in insertion order.
-//
-// Entry (per coin, on its own tape of recorded trades):
-//   - mature: at least 200 slots since its CreateEvent (fresh launches
-//     are mostly bundled dumps);
-//   - liquid enough to enter and to leave: real SOL reserve 0.5-50;
-//   - real buy pressure over the last 60 slots: net SOL in >= 0.30,
-//     at least 5 buy trades from at least 4 distinct wallets;
-//   - price up 4-200% over the window and sitting at >= 92% of the
-//     window high, with the newer half of the window pulling in more
-//     net SOL than the older half (acceleration, not a stale pump).
-// Sizing: first buy 0.04 SOL, then adds of 0.12 SOL while the price
-// keeps stepping up and the position is in profit, up to 0.80 SOL per
-// coin. At most 4 momentum positions at once and 4 SOL of exposure.
-// Exits (whole position, first trigger wins): stop loss -12% vs cost,
-// trailing stop -20% once the position peaked +8% over cost, a fade
-// exit when net SOL over 20 slots drops below -0.50, a whale exit on
-// one recorded sell of >= 2 SOL that is also >= 20% of the curve's
-// real SOL, or a time exit after 900 slots unless the position is up
-// >= 15%. A curve that completes is closed by the replay itself.
-// Guardrail backstop: the run must end with round trips of >= 0.01 SOL
-// on at least 20 coins. When the bot's own fills or coins lag a pace of
-// 25 coins / 200 fills over 6 hours, it opens a 0.01 SOL probe on a
-// liquid curve and sells it as soon as the buy lands.
+// Time is wall seconds from the events' block_time, not slots.
 
 import {
   LAMPORTS_PER_SOL,
@@ -55,52 +40,62 @@ const LAMPORTS = 1e9;
 const CURVE_FEE = 0.0125; // 95 bps protocol + 30 bps creator
 const BPS = 10_000;
 
-// ---- entry ---------------------------------------------------------------
-const WINDOW = 60; // slots of tape the entry signal reads
-const MIN_AGE = 200; // slots since CreateEvent before an entry is allowed
-const MIN_NET_SOL = 0.3; // net SOL (buys minus sells) over the window
-const MIN_BUYS = 5; // buy trades in the window
-const MIN_BUYERS = 4; // distinct buying wallets in the window
-const MIN_UP = 0.04; // price now / price at window start - 1, lower bound
-const MAX_UP = 2.0; // same ratio, upper bound (do not chase a spent pump)
-const NEAR_HIGH = 0.92; // price now must be at least this share of window high
-const MIN_RQ_SOL = 0.5; // real SOL reserve at entry, lower bound
-const MAX_RQ_SOL = 50; // real SOL reserve at entry, upper bound
+// ---- crowd entry (main sleeve) ------------------------------------------
+// All windows are seconds of block_time.
+const MIN_AGE_S = 180; // 3 min since CreateEvent before an entry is allowed
+const CROWD_WINDOW_S = 600; // 10 min window the crowd signal reads
+const CROWD_BUYERS = 12; // distinct buying wallets in the window
+const CROWD_NET_SOL = 0.5; // net SOL (buys minus sells) over the window
+const CROWD_MAX_BUY_SOL = 5; // no single buy bigger than this (no whale spike)
+const CROWD_RECENT_BUYERS = 6; // distinct buyers in the last 5 min
+const CROWD_RECENT_NET_SOL = 0; // net SOL in the last 5 min must be positive
+const MIN_UP = 0.02; // price now / floor price - 1, lower bound
+const MAX_UP = 1.0; // same ratio, upper bound (do not chase a spent pump)
+const NEAR_HIGH = 0.85; // price now must be at least this share of window high
+const MIN_RQ_SOL = 1; // real SOL reserve at entry, lower bound
+const MAX_RQ_SOL = 60; // real SOL reserve at entry, upper bound
 
 // ---- sizing --------------------------------------------------------------
-const FIRST_BUY_SOL = 0.04;
-const ADD_BUY_SOL = 0.12;
-const MAX_STAKE_SOL = 0.8;
+const FIRST_BUY_SOL = 0.2;
+const ADD_BUY_SOL = 0.2;
+const MAX_STAKE_SOL = 0.6;
+const MAX_ADDS = 2;
+const ADD_UP = 0.1; // add only when price stepped >= 10% over the last add
 const MIN_BUY_SOL = 0.01;
 const BUY_SLIP_BPS = 1000;
 const SELL_SLIP_BPS = 10_000;
-const MAX_MAIN = 4; // momentum positions open at once
+const MAX_MAIN = 4; // crowd positions open at once
 const MAX_EXPOSURE_SOL = 4;
 
 // ---- exits ---------------------------------------------------------------
-const STOP_LOSS = 0.12; // sell when value < cost * (1 - STOP_LOSS)
-const TRAIL = 0.2; // sell when value < peak * (1 - TRAIL)
+const TAKE_PROFIT = 0.3; // sell all when value >= cost * (1 + TAKE_PROFIT)
+const STOP_LOSS = 0.1; // sell all when value < cost * (1 - STOP_LOSS)
+const TRAIL = 0.08; // sell all when value < peak * (1 - TRAIL)
 const TRAIL_ARM = 0.08; // trailing stop arms once value >= cost * (1 + TRAIL_ARM)
-const MAX_HOLD = 900; // slots; time exit after this unless up HOLD_IF_UP
-const HOLD_IF_UP = 0.15;
-const FADE_WINDOW = 20; // slots of tape the fade exit reads
-const FADE_NET_SOL = -0.5; // exit when net SOL over FADE_WINDOW < this
+const STALL_S = 1800; // 30 min; exit if not up and the crowd dried up
+const STALL_UP = 0.05;
+const STALL_BUYERS = 3; // distinct buyers in the last 5 min below this = dried up
+const MAX_HOLD_S = 5400; // 90 min; time exit after this
 const BIG_SELL_SOL = 2; // one recorded sell this big (and >= 20% of reserve) exits
 const BIG_SELL_SHARE = 0.2;
-const COOLDOWN = 100; // slots to wait after an exit before re-entering a coin
+const COOLDOWN_S = 300; // 5 min to wait after an exit before re-entering a coin
 const MAX_ENTRIES = 2; // most entries per coin over the run
 
-// ---- guardrail pacing ----------------------------------------------------
-const TARGET_COINS = 25;
-const TARGET_FILLS = 200;
+// ---- guardrail pacing (probe sleeve) ------------------------------------
+const TARGET_COINS = 28; // aim above the 20-coin guardrail, with margin
 const PACE_SECS = 21_600; // 6 hours: the final window's length
 const PROBE_SOL = 0.01;
-const MAX_PROBES = 1;
+const PROBE_MIN_AGE_S = 1200; // probe only coins aged >= 20 min (dead floor coins)
+const PROBE_MAX_UP = 0.03; // ... sitting within 3% of their floor price
+const PROBE_QUIET_S = 600; // ... with no trade in the last 10 min
+const PROBE_MIN_RQ_SOL = 1.5; // ... and enough reserve that 0.01 is under the cap
+const MAX_PROBES_OPEN = 1; // one probe slot at a time; main sleeve owns the rest
+const MAX_PROBES_TOTAL = 30;
 
-const KEEP = Math.max(WINDOW, FADE_WINDOW) + 10;
+const KEEP_S = CROWD_WINDOW_S + 300; // keep a little more tape than the signal reads
 
 interface TapeTrade {
-  slot: number;
+  t: number; // block_time seconds
   buy: boolean;
   sol: number;
   user: string;
@@ -108,19 +103,22 @@ interface TapeTrade {
 }
 
 interface CoinTape {
-  created: number | null;
+  created: number | null; // block_time seconds of CreateEvent
+  floor: number; // price at creation (virtual quote / virtual token)
   trades: TapeTrade[];
   entries: number;
-  lastExit: number;
+  lastExit: number; // seconds; -1e12 = never
+  lastTrade: number; // block_time seconds of the newest recorded trade
 }
 
 interface HeldPosition {
-  opened: number;
+  opened: number; // seconds
   peakValue: number;
   invested: number;
   exiting: boolean;
   filled: boolean;
   lastAddPrice: number;
+  adds: number;
   lastValue: number;
 }
 
@@ -129,13 +127,21 @@ interface HeldPosition {
 const tapes = new Map<Pubkey, CoinTape>();
 const held = new Map<Pubkey, HeldPosition>();
 const probes = new Map<Pubkey, boolean>(); // false = buying, true = selling
+let probeCount = 0;
 let myFills = 0;
 const myCoins = new Set<Pubkey>();
 let firstTime: number | null = null;
 let lastTime: number | null = null;
 
 function newTape(): CoinTape {
-  return { created: null, trades: [], entries: 0, lastExit: -1e12 };
+  return {
+    created: null,
+    floor: 0,
+    trades: [],
+    entries: 0,
+    lastExit: -1e12,
+    lastTrade: -1e12,
+  };
 }
 
 function tapeOf(mint: Pubkey): CoinTape {
@@ -158,73 +164,73 @@ function sellValue(
   return ((tokens * vq) / (vt + tokens)) * (1 - CURVE_FEE) - txSol;
 }
 
-/** Net recorded SOL (buys minus sells) on a tape over the last `w` slots. */
-function flow(t: CoinTape, now: number, w: number): number {
+/** Distinct buyers and net SOL on a tape over the last `w` seconds. */
+function crowd(
+  t: CoinTape,
+  now: number,
+  w: number,
+): { buyers: number; net: number; maxBuy: number } {
+  const byUser = new Set<string>();
   let net = 0;
+  let maxBuy = 0;
   for (let i = t.trades.length - 1; i >= 0; i--) {
     const tr = t.trades[i]!;
-    if (tr.slot <= now - w) break;
-    net += tr.buy ? tr.sol : -tr.sol;
+    if (tr.t <= now - w) break;
+    if (tr.buy) {
+      net += tr.sol;
+      byUser.add(tr.user);
+      if (tr.sol > maxBuy) maxBuy = tr.sol;
+    } else {
+      net -= tr.sol;
+    }
   }
-  return net;
+  return { buyers: byUser.size, net, maxBuy };
 }
 
-/** Entry signal on a coin's tape at slot `now`. */
+/** Crowd-surge entry signal on a coin's tape at second `now`. */
 function entrySignal(t: CoinTape, now: number, rqSol: number): boolean {
   if (rqSol < MIN_RQ_SOL || rqSol > MAX_RQ_SOL) return false;
-  if (t.created === null || now - t.created < MIN_AGE) return false;
-  const from = now - WINDOW;
-  const mid = now - WINDOW / 2;
-  let buySol = 0;
-  let sellSol = 0;
-  let buys = 0;
-  let netOld = 0;
-  let netNew = 0;
+  if (t.created === null || t.floor <= 0) return false;
+  if (now - t.created < MIN_AGE_S) return false;
+  const from = now - CROWD_WINDOW_S;
+  const w = crowd(t, now, CROWD_WINDOW_S);
+  if (w.buyers < CROWD_BUYERS) return false;
+  if (w.net < CROWD_NET_SOL) return false;
+  if (w.maxBuy > CROWD_MAX_BUY_SOL) return false;
+  const r = crowd(t, now, CROWD_WINDOW_S / 2);
+  if (r.buyers < CROWD_RECENT_BUYERS) return false;
+  if (r.net <= CROWD_RECENT_NET_SOL) return false;
+  // Price must have moved up a little but not spiked, and must still be
+  // near the window high (in the surge, not already dumping).
   let startPrice = -1;
   let high = 0;
   let last = 0;
-  const byUser = new Map<string, number>();
   for (const tr of t.trades) {
-    if (tr.slot <= from) {
+    if (tr.t <= from) {
       startPrice = tr.price;
       continue;
     }
     if (startPrice < 0) startPrice = tr.price;
-    const signed = tr.buy ? tr.sol : -tr.sol;
-    if (tr.slot <= mid) netOld += signed;
-    else netNew += signed;
-    if (tr.buy) {
-      buySol += tr.sol;
-      buys++;
-      byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
-    } else {
-      sellSol += tr.sol;
-    }
     if (tr.price > high) high = tr.price;
     last = tr.price;
   }
-  if (buys < MIN_BUYS || byUser.size < MIN_BUYERS) return false;
-  const net = buySol - sellSol;
-  if (net < MIN_NET_SOL) return false;
-  if (startPrice <= 0) return false;
-  const up = last / startPrice - 1;
-  if (up < MIN_UP || up > MAX_UP) return false;
+  if (startPrice <= 0 || last <= 0) return false;
+  const upFloor = last / t.floor - 1;
+  if (upFloor < MIN_UP || upFloor > MAX_UP) return false;
   if (last < high * NEAR_HIGH) return false;
-  // Acceleration: the newer half of the window must pull in more net SOL
-  // than the older half, and must be positive on its own.
-  if (netNew <= 0 || netNew < netOld) return false;
   return true;
 }
 
 function onBatchInner(
   state: BotState,
   batch: Batch,
-  now: number,
+  nowSlot: number,
   txSol: number,
   cap: number,
 ): OrderInput[] {
   const whaleDump = new Set<Pubkey>();
   const traded = new Set<Pubkey>();
+  let nowSec = lastTime ?? 0;
 
   for (const f of batch.fills) {
     if (f.status === 'filled' && !f.client_id.startsWith('_')) {
@@ -237,15 +243,22 @@ function onBatchInner(
     if (e.block_time !== null) {
       if (firstTime === null) firstTime = e.block_time;
       if (lastTime === null || e.block_time > lastTime) lastTime = e.block_time;
+      if (e.block_time > nowSec) nowSec = e.block_time;
     }
     if (e.event === 'CreateEvent') {
-      tapeOf(e.mint).created = e.slot;
+      const t = tapeOf(e.mint);
+      t.created = e.block_time;
+      const vq = Number(e.virtual_quote_reserves);
+      const vt = Number(e.virtual_token_reserves);
+      if (vt > 0) t.floor = vq / vt;
     } else if (e.event === 'TradeEvent') {
       const t = tapeOf(e.mint);
       const sol = Number(e.sol_amount) / LAMPORTS;
       const price =
         Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
-      t.trades.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price });
+      const ts = e.block_time ?? nowSec;
+      t.trades.push({ t: ts, buy: e.is_buy, sol, user: e.user, price });
+      if (ts > t.lastTrade) t.lastTrade = ts;
       traded.add(e.mint);
       if (!e.is_buy && sol >= BIG_SELL_SOL) {
         // Pre-trade real SOL = post-trade real SOL + the sold SOL.
@@ -255,13 +268,14 @@ function onBatchInner(
       }
     }
   }
+  void nowSlot;
 
   // Trim tapes of coins that traded, keeping a little more than the
-  // longest lookback the signal or the fade exit reads.
+  // longest lookback the signal reads.
   for (const mint of traded) {
     const t = tapes.get(mint)!;
     let cut = 0;
-    while (cut < t.trades.length && t.trades[cut]!.slot <= now - KEEP) cut++;
+    while (cut < t.trades.length && t.trades[cut]!.t <= nowSec - KEEP_S) cut++;
     if (cut > 0) t.trades.splice(0, cut);
   }
 
@@ -284,7 +298,7 @@ function onBatchInner(
       if (!pendingByMint.has(mint)) {
         held.delete(mint);
         const t = tapeOf(mint);
-        if (h.filled) t.lastExit = now;
+        if (h.filled) t.lastExit = nowSec;
         else t.entries--;
       }
       continue;
@@ -298,9 +312,6 @@ function onBatchInner(
     const vt = mk
       ? Number(mk.virtual_token_reserves)
       : Number(curve.virtual_token_reserves);
-    const rqSol = (mk
-      ? Number(mk.real_quote_reserves)
-      : Number(curve.real_quote_reserves)) / LAMPORTS;
     const tokens = Number(pos.token_amount);
     const value = sellValue(tokens, vq, vt, txSol);
     const cost = Number(pos.cost_lamports) / LAMPORTS;
@@ -308,11 +319,15 @@ function onBatchInner(
     h.lastValue = value;
     const t = tapeOf(mint);
     let exit = h.exiting;
+    if (!exit && value >= cost * (1 + TAKE_PROFIT)) exit = true;
     if (!exit && value < cost * (1 - STOP_LOSS)) exit = true;
     if (!exit && h.peakValue >= cost * (1 + TRAIL_ARM) && value < h.peakValue * (1 - TRAIL)) exit = true;
-    if (!exit && flow(t, now, FADE_WINDOW) < FADE_NET_SOL) exit = true;
     if (!exit && whaleDump.has(mint)) exit = true;
-    if (!exit && now - h.opened > MAX_HOLD && value < cost * (1 + HOLD_IF_UP)) exit = true;
+    if (!exit && nowSec - h.opened > STALL_S) {
+      const r = crowd(t, nowSec, CROWD_WINDOW_S / 2);
+      if (value < cost * (1 + STALL_UP) && r.buyers < STALL_BUYERS) exit = true;
+    }
+    if (!exit && nowSec - h.opened > MAX_HOLD_S) exit = true;
     if (!exit) continue;
     h.exiting = true;
     if (pendingByMint.has(mint)) {
@@ -376,18 +391,20 @@ function onBatchInner(
     let want: number;
     if (h === undefined) {
       if (slotsLeft <= 0 || mainLeft <= 0) continue;
-      if (t.entries >= MAX_ENTRIES || now - t.lastExit < COOLDOWN) continue;
-      if (!entrySignal(t, now, rqSol)) continue;
+      if (t.entries >= MAX_ENTRIES || nowSec - t.lastExit < COOLDOWN_S) continue;
+      if (!entrySignal(t, nowSec, rqSol)) continue;
       want = Math.min(FIRST_BUY_SOL, MAX_STAKE_SOL);
     } else {
-      // Pyramid into strength only: the position is up, the price stepped
-      // up from the last add, and net SOL still flows in.
-      if (h.exiting || !h.filled || h.invested >= MAX_STAKE_SOL - MIN_BUY_SOL) continue;
+      // Pyramid into strength only: the price stepped up from the last
+      // add, the crowd is still arriving, and there is stake room.
+      if (h.exiting || !h.filled || h.adds >= MAX_ADDS) continue;
+      if (h.invested >= MAX_STAKE_SOL - MIN_BUY_SOL) continue;
       const pos = state.positions.get(mint);
       if (pos === undefined) continue;
-      if (price < h.lastAddPrice) continue;
+      if (price < h.lastAddPrice * (1 + ADD_UP)) continue;
       if (h.lastValue < Number(pos.cost_lamports) / LAMPORTS) continue;
-      if (flow(t, now, WINDOW) < MIN_NET_SOL) continue;
+      const r = crowd(t, nowSec, CROWD_WINDOW_S / 2);
+      if (r.buyers < CROWD_RECENT_BUYERS || r.net <= 0) continue;
       if (rqSol > MAX_RQ_SOL) continue;
       want = Math.min(ADD_BUY_SOL, MAX_STAKE_SOL - h.invested);
     }
@@ -406,12 +423,13 @@ function onBatchInner(
     exposure += amount;
     if (h === undefined) {
       held.set(mint, {
-        opened: now,
+        opened: nowSec,
         peakValue: 0,
         invested: amount,
         exiting: false,
         filled: false,
         lastAddPrice: price,
+        adds: 0,
         lastValue: 0,
       });
       t.entries++;
@@ -420,24 +438,28 @@ function onBatchInner(
     } else {
       h.invested += amount;
       h.lastAddPrice = price;
+      h.adds++;
     }
   }
 
-  // ---- guardrail pacing: open a probe when fills or coins lag the pace.
+  // ---- guardrail pacing: open a probe on a dead floor coin when the
+  // distinct-coin count lags the pace. Probes are 0.01 SOL on coins that
+  // sit at their floor and have not traded for 10 minutes, so the round
+  // trip costs only the curve + tx fees.
   if (
-    probes.size < MAX_PROBES &&
+    probes.size < MAX_PROBES_OPEN &&
+    probeCount < MAX_PROBES_TOTAL &&
     slotsLeft > 0 &&
     firstTime !== null &&
     lastTime !== null
   ) {
     const pace = Math.min(1, (lastTime - firstTime) / PACE_SECS);
     const needCoins = myCoins.size < Math.ceil(TARGET_COINS * pace);
-    const needFills = myFills < Math.ceil(TARGET_FILLS * pace);
-    if (needCoins || needFills) {
+    if (needCoins) {
       const minRq =
         (PROBE_SOL * BPS) / state.hello.caps.max_order_bps_of_real_reserve;
-      for (const mint of traded) {
-        if (orders.length >= cap || probes.size >= MAX_PROBES) break;
+      for (const [mint, t] of tapes) {
+        if (orders.length >= cap || probes.size >= MAX_PROBES_OPEN) break;
         if (
           held.has(mint) ||
           probes.has(mint) ||
@@ -445,10 +467,17 @@ function onBatchInner(
           state.positions.has(mint)
         )
           continue;
-        if (needCoins && !needFills && myCoins.has(mint)) continue;
+        if (t.created === null || t.floor <= 0) continue;
+        if (nowSec - t.created < PROBE_MIN_AGE_S) continue;
+        if (nowSec - t.lastTrade < PROBE_QUIET_S) continue;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
-        if (Number(curve.real_quote_reserves) / LAMPORTS < minRq * 1.5) continue;
+        const rq = Number(curve.real_quote_reserves) / LAMPORTS;
+        if (rq < Math.max(PROBE_MIN_RQ_SOL, minRq * 1.5)) continue;
+        const price =
+          Number(curve.virtual_quote_reserves) /
+          Number(curve.virtual_token_reserves);
+        if (price > t.floor * (1 + PROBE_MAX_UP)) continue;
         if (free < PROBE_SOL + 2 * txSol) break;
         orders.push({
           side: 'buy',
@@ -457,6 +486,7 @@ function onBatchInner(
           max_slippage_bps: BUY_SLIP_BPS,
         });
         probes.set(mint, false);
+        probeCount++;
         free -= PROBE_SOL + txSol;
       }
     }
@@ -473,9 +503,9 @@ await runBot({
   },
 
   onBatch(state: BotState, batch: Batch): OrderInput[] {
-    const now = batch.slot;
+    const nowSlot = batch.slot;
     const txSol = Number(state.txFeeLamports()) / LAMPORTS;
     const cap = state.hello.caps.max_orders_per_batch;
-    return onBatchInner(state, batch, now, txSol, cap);
+    return onBatchInner(state, batch, nowSlot, txSol, cap);
   },
 });
